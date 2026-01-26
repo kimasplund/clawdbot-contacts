@@ -403,6 +403,44 @@ describe('RelationshipEngine', () => {
       expect(relationship.type).toBe('colleague');
       expect(relationship.strength.overall).toBe(0); // No interactions yet
     });
+
+    it('should create a relationship with a label', () => {
+      const contact1 = storage.create(createMockContactInput({
+        givenName: 'Parent',
+        identifiers: [{
+          type: 'email',
+          value: 'parent@example.com',
+          source: 'test',
+          confidence: 1.0,
+        }],
+      }));
+      const contact2 = storage.create(createMockContactInput({
+        givenName: 'Child',
+        identifiers: [{
+          type: 'email',
+          value: 'child@example.com',
+          source: 'test',
+          confidence: 1.0,
+        }],
+      }));
+
+      const relationship = relationshipEngine.createRelationship({
+        sourceId: contact1.id,
+        targetId: contact2.id,
+        type: 'family',
+        label: 'daughter',
+        source: 'user',
+      });
+
+      expect(relationship.id).toBeDefined();
+      expect(relationship.type).toBe('family');
+      expect(relationship.label).toBe('daughter');
+
+      // Verify label is persisted by retrieving
+      const retrieved = relationshipEngine.getRelationship(relationship.id);
+      expect(retrieved).not.toBeNull();
+      expect(retrieved!.label).toBe('daughter');
+    });
   });
 
   describe('recordInteraction', () => {
