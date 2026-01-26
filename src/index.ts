@@ -30,6 +30,21 @@ export {
   AIService,
   type AIServiceConfig,
 } from './services/ai-service.js';
+export {
+  Neo4jService,
+  type Neo4jConfig,
+  type GraphPath,
+  type GraphStats,
+  type ContactNode,
+} from './services/neo4j-service.js';
+export {
+  TimescaleService,
+  type TimescaleConfig,
+  type InteractionEvent,
+  type ContactActivity,
+  type InteractionStats,
+  type TimeRange,
+} from './services/timescale-service.js';
 
 // Adapters
 export {
@@ -86,6 +101,8 @@ import { ContactStorage } from './storage/contacts.js';
 import { EntityResolutionService } from './services/entity-resolution.js';
 import { RelationshipEngine } from './services/relationship-engine.js';
 import { AIService } from './services/ai-service.js';
+import { Neo4jService, type Neo4jConfig } from './services/neo4j-service.js';
+import { TimescaleService, type TimescaleConfig } from './services/timescale-service.js';
 import { AdapterRegistry } from './adapters/base.js';
 import { EmailAdapter } from './adapters/email.js';
 import { ContactCommandHandler } from './skill/commands.js';
@@ -98,6 +115,14 @@ export interface ContactSkillOptions {
   inMemory?: boolean;
   /** ChromaDB server URL */
   chromaUrl?: string;
+  /** Neo4j configuration */
+  neo4j?: Partial<Neo4jConfig>;
+  /** TimescaleDB configuration */
+  timescale?: Partial<TimescaleConfig>;
+  /** Enable Neo4j graph storage */
+  enableNeo4j?: boolean;
+  /** Enable TimescaleDB interaction tracking */
+  enableTimescale?: boolean;
   /** Initial settings */
   settings?: Partial<Settings>;
 }
@@ -113,11 +138,14 @@ export class ContactSkill {
   private entityResolution: EntityResolutionService;
   private relationshipEngine: RelationshipEngine;
   private aiService: AIService;
+  private neo4jService: Neo4jService | null = null;
+  private timescaleService: TimescaleService | null = null;
   private adapterRegistry: AdapterRegistry;
   private commands: ContactCommandHandler;
   private initialized = false;
 
   constructor(options: ContactSkillOptions = {}) {
+
     // Initialize database
     this.database = new ContactDatabase({
       path: options.dbPath,
@@ -136,6 +164,14 @@ export class ContactSkill {
       { chromaUrl: options.chromaUrl }
     );
 
+    // Initialize optional services
+    if (options.enableNeo4j !== false) {
+      this.neo4jService = new Neo4jService(options.neo4j);
+    }
+    if (options.enableTimescale !== false) {
+      this.timescaleService = new TimescaleService(options.timescale);
+    }
+
     // Initialize adapter registry
     this.adapterRegistry = new AdapterRegistry();
     this.adapterRegistry.register(new EmailAdapter());
@@ -147,7 +183,9 @@ export class ContactSkill {
       this.relationshipEngine,
       this.aiService,
       this.adapterRegistry,
-      options.settings
+      options.settings,
+      this.neo4jService ?? undefined,
+      this.timescaleService ?? undefined
     );
   }
 
@@ -159,6 +197,26 @@ export class ContactSkill {
 
     // Initialize AI service (connects to ChromaDB)
     await this.aiService.initialize();
+
+    // Initialize Neo4j if enabled
+    if (this.neo4jService) {
+      try {
+        await this.neo4jService.initialize();
+      } catch (error) {
+        console.warn('Neo4j initialization failed (graph features disabled):', error);
+        this.neo4jService = null;
+      }
+    }
+
+    // Initialize TimescaleDB if enabled
+    if (this.timescaleService) {
+      try {
+        await this.timescaleService.initialize();
+      } catch (error) {
+        console.warn('TimescaleDB initialization failed (interaction tracking disabled):', error);
+        this.timescaleService = null;
+      }
+    }
 
     this.initialized = true;
   }
@@ -460,6 +518,20 @@ export class ContactSkill {
   }
 
   /**
+   * Get Neo4j service (if enabled)
+   */
+  getNeo4jService(): Neo4jService | null {
+    return this.neo4jService;
+  }
+
+  /**
+   * Get TimescaleDB service (if enabled)
+   */
+  getTimescaleService(): TimescaleService | null {
+    return this.timescaleService;
+  }
+
+  /**
    * Get adapter registry
    */
   getAdapterRegistry(): AdapterRegistry {
@@ -474,13 +546,79 @@ export class ContactSkill {
   }
 
   // ============================================================================
+  // Graph Queries (Neo4j)
+  // ============================================================================
+
+  /**
+   * Find degrees of separation between two contacts
+   */
+  async findDegreesOfSeparation(contact1Id: string, contact2Id: string) {
+    this.ensureInitialized();
+    return this.commands.findDegreesOfSeparation(contact1Id, contact2Id);
+  }
+
+  /**
+   * Find who knows a contact
+   */
+  async whoKnows(contactId: string, depth?: number) {
+    this.ensureInitialized();
+    return this.commands.whoKnows(contactId, depth);
+  }
+
+  /**
+   * Get mutual connections between two contacts
+   */
+  async getMutualConnections(contact1Id: string, contact2Id: string) {
+    this.ensureInitialized();
+    return this.commands.getMutualConnections(contact1Id, contact2Id);
+  }
+
+  // ============================================================================
+  // Interaction Tracking (TimescaleDB)
+  // ============================================================================
+
+  /**
+   * Record that a contact was viewed
+   */
+  async recordView(contactId: string) {
+    this.ensureInitialized();
+    return this.commands.recordView(contactId);
+  }
+
+  /**
+   * Get contacts not interacted with in N days
+   */
+  async getStaleContacts(days: number) {
+    this.ensureInitialized();
+    return this.commands.getStaleContacts(days);
+  }
+
+  /**
+   * Get interaction history for a contact
+   */
+  async getInteractionHistory(contactId: string, options?: { limit?: number }) {
+    this.ensureInitialized();
+    return this.commands.getInteractionHistory(contactId, options);
+  }
+
+  // ============================================================================
   // Lifecycle
   // ============================================================================
 
   /**
    * Close the skill and release resources
    */
-  close(): void {
+  async close(): Promise<void> {
+    // Close Neo4j connection
+    if (this.neo4jService) {
+      await this.neo4jService.close();
+    }
+
+    // Close TimescaleDB connection
+    if (this.timescaleService) {
+      await this.timescaleService.close();
+    }
+
     this.database.close();
     this.initialized = false;
   }
@@ -491,6 +629,18 @@ export class ContactSkill {
   async reindex(): Promise<number> {
     this.ensureInitialized();
     return this.aiService.reindexAll();
+  }
+
+  /**
+   * Sync all contacts to Neo4j graph
+   */
+  async syncToGraph(): Promise<number> {
+    this.ensureInitialized();
+    if (!this.neo4jService) {
+      throw new Error('Neo4j is not enabled');
+    }
+    const contacts = this.storage.list({ limit: 10000 });
+    return this.neo4jService.syncContacts(contacts);
   }
 }
 

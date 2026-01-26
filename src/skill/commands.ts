@@ -9,6 +9,8 @@ import { ContactStorage } from '../storage/contacts.js';
 import { EntityResolutionService } from '../services/entity-resolution.js';
 import { RelationshipEngine } from '../services/relationship-engine.js';
 import { AIService } from '../services/ai-service.js';
+import { Neo4jService, type GraphPath, type ContactNode } from '../services/neo4j-service.js';
+import { TimescaleService, type ContactActivity, type InteractionStats, type InteractionEvent } from '../services/timescale-service.js';
 import { AdapterRegistry, type PlatformAdapter } from '../adapters/base.js';
 import type {
   Contact,
@@ -108,6 +110,8 @@ export class ContactCommandHandler {
   private entityResolution: EntityResolutionService;
   private relationshipEngine: RelationshipEngine;
   private aiService: AIService;
+  private neo4jService: Neo4jService | undefined;
+  private timescaleService: TimescaleService | undefined;
   private adapterRegistry: AdapterRegistry;
   private settings: Settings;
   private context: CommandContext;
@@ -118,12 +122,16 @@ export class ContactCommandHandler {
     relationshipEngine: RelationshipEngine,
     aiService: AIService,
     adapterRegistry: AdapterRegistry,
-    settings?: Partial<Settings>
+    settings?: Partial<Settings>,
+    neo4jService?: Neo4jService,
+    timescaleService?: TimescaleService
   ) {
     this.storage = storage;
     this.entityResolution = entityResolution;
     this.relationshipEngine = relationshipEngine;
     this.aiService = aiService;
+    this.neo4jService = neo4jService;
+    this.timescaleService = timescaleService;
     this.adapterRegistry = adapterRegistry;
 
     this.settings = {
@@ -293,6 +301,15 @@ export class ContactCommandHandler {
       .filter(s => s.contactId === contactId)
       .slice(0, 5);
 
+    // Record view in TimescaleDB for interaction tracking
+    if (this.timescaleService?.isConnected()) {
+      try {
+        await this.timescaleService.recordView(contactId);
+      } catch (error) {
+        console.warn('Failed to record view in TimescaleDB:', error);
+      }
+    }
+
     // Set context
     this.context.activeContactId = contactId;
 
@@ -459,6 +476,7 @@ export class ContactCommandHandler {
       };
     }
 
+    // Create relationship in SQLite
     const relationship = this.relationshipEngine.createRelationship({
       sourceId,
       targetId,
@@ -469,6 +487,19 @@ export class ContactCommandHandler {
       notes: options.notes,
       source: 'user',
     });
+
+    // Also store in Neo4j for graph queries
+    if (this.neo4jService?.isConnected()) {
+      try {
+        // Ensure both contacts are in the graph
+        await this.neo4jService.upsertContact(source);
+        await this.neo4jService.upsertContact(target);
+        // Create the relationship
+        await this.neo4jService.upsertRelationship(relationship);
+      } catch (error) {
+        console.warn('Failed to store relationship in Neo4j:', error);
+      }
+    }
 
     const labelSuffix = options.label ? ` [${options.label}]` : '';
     return {
@@ -1019,16 +1050,461 @@ export class ContactCommandHandler {
       bySource[contact.source] = (bySource[contact.source] || 0) + 1;
     }
 
+    // Get TimescaleDB stats if available
+    let timescaleStats: { totalInteractions: number } | null = null;
+    if (this.timescaleService?.isConnected()) {
+      try {
+        timescaleStats = await this.timescaleService.getOverallStats();
+      } catch {
+        // Ignore
+      }
+    }
+
+    // Get Neo4j stats if available
+    let graphStats: { totalEdges: number } | null = null;
+    if (this.neo4jService?.isConnected()) {
+      try {
+        graphStats = await this.neo4jService.getGraphStats();
+      } catch {
+        // Ignore
+      }
+    }
+
     return {
       success: true,
       data: {
         totalContacts: total,
         byTier,
         bySource,
-        totalRelationships: 0, // Would need to query relationships table
-        totalInteractions: 0,  // Would need to query interactions table
+        totalRelationships: graphStats?.totalEdges ?? 0,
+        totalInteractions: timescaleStats?.totalInteractions ?? 0,
         indexedContacts: indexStats.totalIndexed,
       },
     };
+  }
+
+  // ============================================================================
+  // Neo4j Graph Queries
+  // ============================================================================
+
+  /**
+   * Find degrees of separation between two contacts
+   */
+  async findDegreesOfSeparation(
+    contact1Id: string,
+    contact2Id: string
+  ): Promise<CommandResult<{
+    path: GraphPath | null;
+    degrees: number;
+  }>> {
+    if (!this.neo4jService?.isConnected()) {
+      return {
+        success: false,
+        error: 'Neo4j graph database is not available',
+      };
+    }
+
+    const contact1 = this.storage.get(contact1Id);
+    const contact2 = this.storage.get(contact2Id);
+
+    if (!contact1 || !contact2) {
+      return {
+        success: false,
+        error: `Contact not found: ${!contact1 ? contact1Id : contact2Id}`,
+      };
+    }
+
+    try {
+      const path = await this.neo4jService.findShortestPath(contact1Id, contact2Id);
+
+      if (!path) {
+        return {
+          success: true,
+          data: { path: null, degrees: -1 },
+          message: `No connection found between ${contact1.displayName} and ${contact2.displayName}`,
+        };
+      }
+
+      return {
+        success: true,
+        data: { path, degrees: path.length },
+        message: `${contact1.displayName} is ${path.length} degree(s) from ${contact2.displayName}`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to find path',
+      };
+    }
+  }
+
+  /**
+   * Find who knows a contact (directly or through connections)
+   */
+  async whoKnows(
+    contactId: string,
+    depth: number = 1
+  ): Promise<CommandResult<ContactNode[]>> {
+    if (!this.neo4jService?.isConnected()) {
+      return {
+        success: false,
+        error: 'Neo4j graph database is not available',
+      };
+    }
+
+    const contact = this.storage.get(contactId);
+    if (!contact) {
+      return {
+        success: false,
+        error: `Contact not found: ${contactId}`,
+      };
+    }
+
+    try {
+      const knowers = await this.neo4jService.whoKnows(contactId, depth);
+
+      return {
+        success: true,
+        data: knowers,
+        message: `Found ${knowers.length} contact(s) who know ${contact.displayName}`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to query graph',
+      };
+    }
+  }
+
+  /**
+   * Get mutual connections between two contacts
+   */
+  async getMutualConnections(
+    contact1Id: string,
+    contact2Id: string
+  ): Promise<CommandResult<ContactNode[]>> {
+    if (!this.neo4jService?.isConnected()) {
+      return {
+        success: false,
+        error: 'Neo4j graph database is not available',
+      };
+    }
+
+    const contact1 = this.storage.get(contact1Id);
+    const contact2 = this.storage.get(contact2Id);
+
+    if (!contact1 || !contact2) {
+      return {
+        success: false,
+        error: `Contact not found: ${!contact1 ? contact1Id : contact2Id}`,
+      };
+    }
+
+    try {
+      const mutual = await this.neo4jService.getMutualConnections(contact1Id, contact2Id);
+
+      return {
+        success: true,
+        data: mutual,
+        message: `Found ${mutual.length} mutual connection(s) between ${contact1.displayName} and ${contact2.displayName}`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to query graph',
+      };
+    }
+  }
+
+  /**
+   * Find who could introduce two contacts
+   */
+  async findIntroducers(
+    contact1Id: string,
+    contact2Id: string
+  ): Promise<CommandResult<Array<{ introducer: ContactNode; path: GraphPath }>>> {
+    if (!this.neo4jService?.isConnected()) {
+      return {
+        success: false,
+        error: 'Neo4j graph database is not available',
+      };
+    }
+
+    try {
+      const introducers = await this.neo4jService.findIntroductionPaths(contact1Id, contact2Id);
+
+      return {
+        success: true,
+        data: introducers,
+        message: `Found ${introducers.length} potential introducer(s)`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to find introducers',
+      };
+    }
+  }
+
+  /**
+   * Get most connected contacts in the network
+   */
+  async getMostConnected(limit: number = 10): Promise<CommandResult<ContactNode[]>> {
+    if (!this.neo4jService?.isConnected()) {
+      return {
+        success: false,
+        error: 'Neo4j graph database is not available',
+      };
+    }
+
+    try {
+      const contacts = await this.neo4jService.getMostConnected(limit);
+
+      return {
+        success: true,
+        data: contacts,
+        message: `Top ${contacts.length} most connected contacts`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to query graph',
+      };
+    }
+  }
+
+  // ============================================================================
+  // TimescaleDB Interaction Tracking
+  // ============================================================================
+
+  /**
+   * Record a contact view (for interaction tracking)
+   */
+  async recordView(contactId: string): Promise<CommandResult<string>> {
+    if (!this.timescaleService?.isConnected()) {
+      return {
+        success: false,
+        error: 'TimescaleDB is not available',
+      };
+    }
+
+    try {
+      const id = await this.timescaleService.recordView(contactId);
+      return {
+        success: true,
+        data: id,
+        message: 'View recorded',
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to record view',
+      };
+    }
+  }
+
+  /**
+   * Record an interaction with a contact
+   */
+  async recordInteractionEvent(
+    contactId: string,
+    eventType: 'view' | 'message' | 'call' | 'email' | 'meeting',
+    options: {
+      direction?: 'inbound' | 'outbound' | 'bidirectional';
+      platform?: string;
+      subject?: string;
+    } = {}
+  ): Promise<CommandResult<string>> {
+    if (!this.timescaleService?.isConnected()) {
+      return {
+        success: false,
+        error: 'TimescaleDB is not available',
+      };
+    }
+
+    const contact = this.storage.get(contactId);
+    if (!contact) {
+      return {
+        success: false,
+        error: `Contact not found: ${contactId}`,
+      };
+    }
+
+    try {
+      const id = await this.timescaleService.recordInteraction({
+        contactId,
+        eventType,
+        direction: options.direction,
+        platform: options.platform,
+        subject: options.subject,
+      });
+
+      return {
+        success: true,
+        data: id,
+        message: `Recorded ${eventType} interaction with ${contact.displayName}`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to record interaction',
+      };
+    }
+  }
+
+  /**
+   * Get contacts not interacted with in N days
+   */
+  async getStaleContacts(days: number): Promise<CommandResult<ContactActivity[]>> {
+    if (!this.timescaleService?.isConnected()) {
+      return {
+        success: false,
+        error: 'TimescaleDB is not available',
+      };
+    }
+
+    try {
+      const stale = await this.timescaleService.getStaleContacts(days);
+
+      // Enrich with contact names
+      const enriched = stale.map((activity) => {
+        const contact = this.storage.get(activity.contactId);
+        return {
+          ...activity,
+          displayName: contact?.displayName,
+        };
+      });
+
+      return {
+        success: true,
+        data: enriched,
+        message: `Found ${stale.length} contacts not interacted with in ${days} days`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to get stale contacts',
+      };
+    }
+  }
+
+  /**
+   * Get recently contacted contacts
+   */
+  async getRecentContacts(days: number = 7, limit: number = 20): Promise<CommandResult<ContactActivity[]>> {
+    if (!this.timescaleService?.isConnected()) {
+      return {
+        success: false,
+        error: 'TimescaleDB is not available',
+      };
+    }
+
+    try {
+      const recent = await this.timescaleService.getRecentContacts(days, limit);
+
+      // Enrich with contact names
+      const enriched = recent.map((activity) => {
+        const contact = this.storage.get(activity.contactId);
+        return {
+          ...activity,
+          displayName: contact?.displayName,
+        };
+      });
+
+      return {
+        success: true,
+        data: enriched,
+        message: `Found ${recent.length} contacts interacted with in the last ${days} days`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to get recent contacts',
+      };
+    }
+  }
+
+  /**
+   * Get interaction history for a contact
+   */
+  async getInteractionHistory(
+    contactId: string,
+    options: { limit?: number; eventTypes?: string[] } = {}
+  ): Promise<CommandResult<InteractionEvent[]>> {
+    if (!this.timescaleService?.isConnected()) {
+      return {
+        success: false,
+        error: 'TimescaleDB is not available',
+      };
+    }
+
+    const contact = this.storage.get(contactId);
+    if (!contact) {
+      return {
+        success: false,
+        error: `Contact not found: ${contactId}`,
+      };
+    }
+
+    try {
+      const history = await this.timescaleService.getInteractionHistory(contactId, {
+        limit: options.limit ?? 50,
+        eventTypes: options.eventTypes,
+      });
+
+      return {
+        success: true,
+        data: history,
+        message: `Found ${history.length} interactions with ${contact.displayName}`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to get interaction history',
+      };
+    }
+  }
+
+  /**
+   * Get interaction statistics for a contact
+   */
+  async getInteractionStats(contactId: string): Promise<CommandResult<InteractionStats | null>> {
+    if (!this.timescaleService?.isConnected()) {
+      return {
+        success: false,
+        error: 'TimescaleDB is not available',
+      };
+    }
+
+    const contact = this.storage.get(contactId);
+    if (!contact) {
+      return {
+        success: false,
+        error: `Contact not found: ${contactId}`,
+      };
+    }
+
+    try {
+      const stats = await this.timescaleService.getInteractionStats(contactId);
+
+      if (!stats) {
+        return {
+          success: true,
+          data: null,
+          message: `No interactions recorded for ${contact.displayName}`,
+        };
+      }
+
+      return {
+        success: true,
+        data: stats,
+        message: `Interaction stats for ${contact.displayName}: ${stats.totalInteractions} total interactions`,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to get interaction stats',
+      };
+    }
   }
 }
