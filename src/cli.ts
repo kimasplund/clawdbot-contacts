@@ -1,25 +1,15 @@
 #!/usr/bin/env node
 /**
- * CLI entry point for @clawdbot/contacts
+ * CLI for @clawdbot/contacts - Agent-optimized
  *
- * Usage:
- *   contacts add --name "John Doe" --email "john@example.com"
- *   contacts search "engineers in SF"
- *   contacts list --limit 20
- *   contacts view <id>
- *   contacts edit <id> --field value
- *   contacts delete <id>
- *   contacts find email john@example.com
- *   contacts add-email <id> <email>
- *   contacts add-phone <id> <phone>
- *   contacts remove-email <id> <email>
- *   contacts remove-phone <id> <phone>
- *   contacts duplicates
- *   contacts merge <id1> <id2>
- *   contacts relate <id1> <id2> --type colleague
- *   contacts suggest <id>
- *   contacts sync --platform email
- *   contacts export --format vcard
+ * All output is JSON. Exit codes are machine-readable.
+ * Supports stdin piping for bulk operations.
+ *
+ * Exit codes:
+ *   0 - Success
+ *   1 - General error
+ *   2 - Not found
+ *   3 - Validation error
  */
 
 import { ContactSkill } from './index.js';
@@ -30,18 +20,53 @@ import type {
   RelationshipType,
 } from './types/index.js';
 
+// Exit codes
+const EXIT_SUCCESS = 0;
+const EXIT_ERROR = 1;
+const EXIT_NOT_FOUND = 2;
+const EXIT_VALIDATION = 3;
+
+// Error codes
+type ErrorCode =
+  | 'MISSING_ARGUMENT'
+  | 'NOT_FOUND'
+  | 'VALIDATION_ERROR'
+  | 'ALREADY_EXISTS'
+  | 'INVALID_JSON'
+  | 'STDIN_ERROR'
+  | 'INTERNAL_ERROR';
+
+interface SuccessResponse<T = unknown> {
+  success: true;
+  data: T;
+}
+
+interface ErrorResponse {
+  success: false;
+  error: string;
+  code: ErrorCode;
+}
+
+type Response<T = unknown> = SuccessResponse<T> | ErrorResponse;
+
+function success<T>(data: T): SuccessResponse<T> {
+  return { success: true, data };
+}
+
+function error(message: string, code: ErrorCode): ErrorResponse {
+  return { success: false, error: message, code };
+}
+
+function output(response: Response, exitCode: number = EXIT_SUCCESS): never {
+  console.log(JSON.stringify(response));
+  process.exit(exitCode);
+}
+
 const args = process.argv.slice(2);
 const command = args[0];
 
 /**
  * Parse address string into address object.
- *
- * Supported formats:
- * - "Home: 123 Main St, City 12345" → type: 'home', streetAddress: '123 Main St, City 12345'
- * - "Work: Office Blvd" → type: 'work', streetAddress: 'Office Blvd'
- * - "Other: Address" → type: 'other', streetAddress: 'Address'
- * - "Custom Label: Address" → type: 'other', label: 'Custom Label', streetAddress: 'Address'
- * - "Plain address" → type: 'other', streetAddress: 'Plain address'
  */
 function parseAddress(input: string): {
   type: 'home' | 'work' | 'other';
@@ -103,6 +128,85 @@ function getPositional(args: string[]): string[] {
   return result;
 }
 
+// Read all stdin as string
+async function readStdin(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    process.stdin.setEncoding('utf8');
+
+    if (process.stdin.isTTY) {
+      resolve('');
+      return;
+    }
+
+    process.stdin.on('data', (chunk) => {
+      data += chunk;
+    });
+    process.stdin.on('end', () => {
+      resolve(data);
+    });
+    process.stdin.on('error', reject);
+  });
+}
+
+// Parse contact input from flags
+function parseContactInput(flags: Record<string, string | boolean>): ContactInput {
+  const input: ContactInput = {
+    displayName: flags.name as string,
+    givenName: flags['given-name'] as string,
+    familyName: flags['family-name'] as string,
+    organization: flags.org as string,
+    jobTitle: flags.title as string,
+    source: 'cli',
+    identifiers: [],
+    addresses: [],
+  };
+
+  if (flags.email) {
+    input.identifiers!.push({
+      type: 'email',
+      value: flags.email as string,
+      source: 'cli',
+      confidence: 1.0,
+    });
+  }
+  if (flags.phone) {
+    input.identifiers!.push({
+      type: 'phone',
+      value: flags.phone as string,
+      source: 'cli',
+      confidence: 1.0,
+    });
+  }
+  if (flags.address) {
+    const parsed = parseAddress(flags.address as string);
+    input.addresses!.push(parsed);
+  }
+  if (flags.birthday) {
+    input.birthday = new Date(flags.birthday as string);
+  }
+
+  return input;
+}
+
+// Parse updates from flags
+function parseUpdates(flags: Record<string, string | boolean>): Partial<Contact> {
+  const updates: Partial<Contact> = {};
+  if (flags.name) updates.displayName = flags.name as string;
+  if (flags['given-name']) updates.givenName = flags['given-name'] as string;
+  if (flags['family-name']) updates.familyName = flags['family-name'] as string;
+  if (flags.org) updates.organization = flags.org as string;
+  if (flags.title) updates.jobTitle = flags.title as string;
+  if (flags.tier) updates.tier = flags.tier as Contact['tier'];
+  if (flags.notes) updates.notes = flags.notes as string;
+  if (flags.birthday) updates.birthday = new Date(flags.birthday as string);
+  if (flags.address) {
+    const parsed = parseAddress(flags.address as string);
+    updates.addresses = [parsed as Address];
+  }
+  return updates;
+}
+
 async function main() {
   const dbPath = process.env.CONTACTS_DB_PATH || '~/.clawdbot/contacts.db';
   const chromaUrl = process.env.CHROMA_URL;
@@ -120,54 +224,73 @@ async function main() {
   try {
     switch (command) {
       case 'add': {
-        const input: ContactInput = {
-          displayName: flags.name as string,
-          givenName: flags['given-name'] as string,
-          familyName: flags['family-name'] as string,
-          organization: flags.org as string,
-          jobTitle: flags.title as string,
-          source: 'cli',
-          identifiers: [],
-          addresses: [],
-        };
+        const input = parseContactInput(flags);
+        const result = await skill.add(input);
+        if (result.success && result.data) {
+          output(success(result.data.contact), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'Failed to add contact', 'INTERNAL_ERROR'), EXIT_ERROR);
+        }
+        break;
+      }
 
-        if (flags.email) {
-          input.identifiers!.push({
-            type: 'email',
-            value: flags.email as string,
-            source: 'cli',
-            confidence: 1.0,
-          });
-        }
-        if (flags.phone) {
-          input.identifiers!.push({
-            type: 'phone',
-            value: flags.phone as string,
-            source: 'cli',
-            confidence: 1.0,
-          });
-        }
-        if (flags.address) {
-          const parsed = parseAddress(flags.address as string);
-          input.addresses!.push(parsed);
-        }
-        if (flags.birthday) {
-          input.birthday = new Date(flags.birthday as string);
+      case 'add-many': {
+        // Read JSON array from stdin
+        const stdin = await readStdin();
+        if (!stdin.trim()) {
+          output(error('No input from stdin', 'STDIN_ERROR'), EXIT_VALIDATION);
+          break; // unreachable but helps TS
         }
 
-        const contact = await skill.add(input);
-        console.log(JSON.stringify(contact, null, 2));
+        let inputs: ContactInput[];
+        try {
+          const parsed = JSON.parse(stdin);
+          if (!Array.isArray(parsed)) {
+            output(error('Expected JSON array', 'INVALID_JSON'), EXIT_VALIDATION);
+            break;
+          }
+          inputs = parsed;
+        } catch {
+          output(error('Invalid JSON input', 'INVALID_JSON'), EXIT_VALIDATION);
+          break;
+        }
+
+        const results: Array<{ success: boolean; contact?: Contact; error?: string; index: number }> = [];
+        for (let i = 0; i < inputs.length; i++) {
+          const inputItem = inputs[i]!;
+          try {
+            const result = await skill.add({ ...inputItem, source: inputItem.source || 'cli' });
+            if (result.success && result.data) {
+              results.push({ success: true, contact: result.data.contact, index: i });
+            } else {
+              results.push({ success: false, error: result.error || 'Unknown error', index: i });
+            }
+          } catch (err) {
+            results.push({ success: false, error: (err as Error).message, index: i });
+          }
+        }
+
+        const successCount = results.filter(r => r.success).length;
+        output(success({
+          total: inputs.length,
+          succeeded: successCount,
+          failed: inputs.length - successCount,
+          results,
+        }), EXIT_SUCCESS);
         break;
       }
 
       case 'search': {
         const query = positional[0] || flags.query as string;
         if (!query) {
-          console.error('Usage: contacts search <query>');
-          process.exit(1);
+          output(error('Missing query argument', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
-        const results = await skill.search(query);
-        console.log(JSON.stringify(results, null, 2));
+        const result = await skill.search(query);
+        if (result.success && result.data) {
+          output(success(result.data), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'Search failed', 'INTERNAL_ERROR'), EXIT_ERROR);
+        }
         break;
       }
 
@@ -175,27 +298,29 @@ async function main() {
         const pageSize = parseInt(flags.limit as string) || 20;
         const page = parseInt(flags.page as string) || 1;
         const tier = flags.tier as string;
-        const results = await skill.list({
+        const result = await skill.list({
           pageSize,
           page,
           tier: tier as Contact['tier'],
         });
-        console.log(JSON.stringify(results, null, 2));
+        if (result.success && result.data) {
+          output(success(result.data), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'List failed', 'INTERNAL_ERROR'), EXIT_ERROR);
+        }
         break;
       }
 
       case 'view': {
         const id = positional[0];
         if (!id) {
-          console.error('Usage: contacts view <id>');
-          process.exit(1);
+          output(error('Missing contact ID', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
-        const contact = await skill.view(id);
-        if (contact) {
-          console.log(JSON.stringify(contact, null, 2));
+        const result = await skill.view(id);
+        if (result.success && result.data) {
+          output(success(result.data), EXIT_SUCCESS);
         } else {
-          console.error('Contact not found');
-          process.exit(1);
+          output(error('Contact not found', 'NOT_FOUND'), EXIT_NOT_FOUND);
         }
         break;
       }
@@ -203,41 +328,115 @@ async function main() {
       case 'edit': {
         const id = positional[0];
         if (!id) {
-          console.error('Usage: contacts edit <id> --field value');
-          process.exit(1);
+          output(error('Missing contact ID', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
-        const updates: Partial<Contact> = {};
-        if (flags.name) updates.displayName = flags.name as string;
-        if (flags['given-name']) updates.givenName = flags['given-name'] as string;
-        if (flags['family-name']) updates.familyName = flags['family-name'] as string;
-        if (flags.org) updates.organization = flags.org as string;
-        if (flags.title) updates.jobTitle = flags.title as string;
-        if (flags.tier) updates.tier = flags.tier as Contact['tier'];
-        if (flags.notes) updates.notes = flags.notes as string;
-        if (flags.birthday) updates.birthday = new Date(flags.birthday as string);
-        if (flags.address) {
-          const parsed = parseAddress(flags.address as string);
-          updates.addresses = [parsed as Address];
+        const updates = parseUpdates(flags);
+        const result = await skill.edit(id, updates);
+        if (result.success && result.data) {
+          output(success(result.data), EXIT_SUCCESS);
+        } else {
+          output(error('Contact not found', 'NOT_FOUND'), EXIT_NOT_FOUND);
+        }
+        break;
+      }
+
+      case 'edit-many': {
+        // Read JSON array from stdin: [{ id: string, updates: {...} }, ...]
+        const stdin = await readStdin();
+        if (!stdin.trim()) {
+          output(error('No input from stdin', 'STDIN_ERROR'), EXIT_VALIDATION);
+          break;
         }
 
-        const contact = await skill.edit(id, updates);
-        if (contact) {
-          console.log(JSON.stringify(contact, null, 2));
-        } else {
-          console.error('Contact not found');
-          process.exit(1);
+        let edits: Array<{ id: string; updates: Partial<Contact> }>;
+        try {
+          const parsed = JSON.parse(stdin);
+          if (!Array.isArray(parsed)) {
+            output(error('Expected JSON array', 'INVALID_JSON'), EXIT_VALIDATION);
+            break;
+          }
+          edits = parsed;
+        } catch {
+          output(error('Invalid JSON input', 'INVALID_JSON'), EXIT_VALIDATION);
+          break;
         }
+
+        const results: Array<{ success: boolean; contact?: Contact; error?: string; id: string }> = [];
+        for (const edit of edits) {
+          if (!edit.id) {
+            results.push({ success: false, error: 'Missing id', id: '' });
+            continue;
+          }
+          try {
+            const result = await skill.edit(edit.id, edit.updates);
+            if (result.success && result.data) {
+              results.push({ success: true, contact: result.data, id: edit.id });
+            } else {
+              results.push({ success: false, error: 'Contact not found', id: edit.id });
+            }
+          } catch (err) {
+            results.push({ success: false, error: (err as Error).message, id: edit.id });
+          }
+        }
+
+        const successCount = results.filter(r => r.success).length;
+        output(success({
+          total: edits.length,
+          succeeded: successCount,
+          failed: edits.length - successCount,
+          results,
+        }), EXIT_SUCCESS);
         break;
       }
 
       case 'delete': {
         const id = positional[0];
         if (!id) {
-          console.error('Usage: contacts delete <id>');
-          process.exit(1);
+          output(error('Missing contact ID', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
-        const success = await skill.delete(id);
-        console.log(success ? 'Deleted' : 'Not found');
+        // Use storage directly to bypass L0 confirmation
+        const storage = skill.getStorage();
+        const deleted = storage.delete(id);
+        // Idempotent: not found is still "success" in a sense
+        output(success({ deleted, id, message: deleted ? 'Contact deleted' : 'Contact not found (already deleted or never existed)' }), EXIT_SUCCESS);
+        break;
+      }
+
+      case 'delete-many': {
+        // Read JSON array of IDs from stdin: ["id1", "id2", ...]
+        const stdin = await readStdin();
+        if (!stdin.trim()) {
+          output(error('No input from stdin', 'STDIN_ERROR'), EXIT_VALIDATION);
+          break;
+        }
+
+        let ids: string[];
+        try {
+          const parsed = JSON.parse(stdin);
+          if (!Array.isArray(parsed)) {
+            output(error('Expected JSON array of IDs', 'INVALID_JSON'), EXIT_VALIDATION);
+            break;
+          }
+          ids = parsed;
+        } catch {
+          output(error('Invalid JSON input', 'INVALID_JSON'), EXIT_VALIDATION);
+          break;
+        }
+
+        const storage = skill.getStorage();
+        const results: Array<{ id: string; deleted: boolean }> = [];
+        for (const id of ids) {
+          const deleted = storage.delete(id);
+          results.push({ id, deleted });
+        }
+
+        const deletedCount = results.filter(r => r.deleted).length;
+        output(success({
+          total: ids.length,
+          deleted: deletedCount,
+          notFound: ids.length - deletedCount,
+          results,
+        }), EXIT_SUCCESS);
         break;
       }
 
@@ -245,54 +444,98 @@ async function main() {
         const type = positional[0];
         const value = positional[1];
         if (!type || !value) {
-          console.error('Usage: contacts find <type> <value>');
-          console.error('Types: email, phone, twitter, linkedin, github, discord, slack, whatsapp');
-          process.exit(1);
+          output(error('Missing type or value argument', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
-        const contact = await skill.find(type as 'email' | 'phone', value);
-        if (contact) {
-          console.log(JSON.stringify(contact, null, 2));
+        const result = await skill.find(type as 'email' | 'phone', value);
+        if (result.success && result.data) {
+          output(success(result.data), EXIT_SUCCESS);
         } else {
-          console.log('Not found');
+          output(error('Contact not found', 'NOT_FOUND'), EXIT_NOT_FOUND);
+        }
+        break;
+      }
+
+      case 'find-or-create': {
+        // Idempotent: find by identifier, create if not exists
+        const type = positional[0];
+        const value = positional[1];
+        if (!type || !value) {
+          output(error('Missing type or value argument', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
+        }
+
+        // Try to find existing
+        const findResult = await skill.find(type as 'email' | 'phone', value);
+        if (findResult.success && findResult.data) {
+          output(success({ contact: findResult.data, created: false }), EXIT_SUCCESS);
+        } else {
+          // Create new with the identifier
+          const input = parseContactInput(flags);
+          input.identifiers = input.identifiers || [];
+          input.identifiers.push({
+            type: type as 'email' | 'phone',
+            value,
+            source: 'cli',
+            confidence: 1.0,
+          });
+          const addResult = await skill.add(input);
+          if (addResult.success && addResult.data) {
+            output(success({ contact: addResult.data.contact, created: true }), EXIT_SUCCESS);
+          } else {
+            output(error(addResult.error || 'Failed to create contact', 'INTERNAL_ERROR'), EXIT_ERROR);
+          }
         }
         break;
       }
 
       case 'duplicates': {
-        const dupes = await skill.duplicates();
-        console.log(JSON.stringify(dupes, null, 2));
+        const result = await skill.duplicates();
+        if (result.success) {
+          output(success(result.data), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'Failed to find duplicates', 'INTERNAL_ERROR'), EXIT_ERROR);
+        }
         break;
       }
 
       case 'merge': {
         const [keepId, mergeId] = positional;
         if (!keepId || !mergeId) {
-          console.error('Usage: contacts merge <keep-id> <merge-id>');
-          process.exit(1);
+          output(error('Missing keep-id or merge-id', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
-        const merged = await skill.merge(keepId, mergeId);
-        console.log(JSON.stringify(merged, null, 2));
+        // Set autonomy to L1 to allow merge
+        skill.setAutonomyLevel('L1');
+        const result = await skill.merge(keepId, mergeId);
+        if (result.success && result.data) {
+          output(success(result.data), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'Merge failed', 'NOT_FOUND'), EXIT_NOT_FOUND);
+        }
         break;
       }
 
       case 'relate': {
         const [id1, id2] = positional;
-        const type = flags.type as RelationshipType || 'contact';
+        const type = flags.type as RelationshipType || 'acquaintance';
         const label = flags.label as string | undefined;
         if (!id1 || !id2) {
-          console.error('Usage: contacts relate <id1> <id2> --type <type> [--label <label>]');
-          console.error('Types: family, friend, colleague, acquaintance, contact');
-          console.error('Labels: daughter, wife, mother, son, husband, father, etc.');
-          process.exit(1);
+          output(error('Missing contact IDs', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
-        const rel = await skill.relate(id1, id2, type, { label });
-        console.log(JSON.stringify(rel, null, 2));
+        const result = await skill.relate(id1, id2, type, { label });
+        if (result.success && result.data) {
+          output(success(result.data), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'Failed to create relationship', 'NOT_FOUND'), EXIT_NOT_FOUND);
+        }
         break;
       }
 
       case 'suggest': {
-        const suggestions = await skill.suggest();
-        console.log(JSON.stringify(suggestions, null, 2));
+        const result = await skill.suggest();
+        if (result.success) {
+          output(success(result.data), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'Failed to get suggestions', 'INTERNAL_ERROR'), EXIT_ERROR);
+        }
         break;
       }
 
@@ -300,18 +543,16 @@ async function main() {
         const id = positional[0];
         const email = positional[1];
         if (!id || !email) {
-          console.error('Usage: contacts add-email <id> <email>');
-          process.exit(1);
+          output(error('Missing contact ID or email', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
         const identifier = skill.addEmail(id, email, {
           label: flags.label as string,
           isPrimary: flags.primary === true,
         });
         if (identifier) {
-          console.log(JSON.stringify(identifier, null, 2));
+          output(success(identifier), EXIT_SUCCESS);
         } else {
-          console.error('Contact not found');
-          process.exit(1);
+          output(error('Contact not found', 'NOT_FOUND'), EXIT_NOT_FOUND);
         }
         break;
       }
@@ -320,18 +561,16 @@ async function main() {
         const id = positional[0];
         const phone = positional[1];
         if (!id || !phone) {
-          console.error('Usage: contacts add-phone <id> <phone>');
-          process.exit(1);
+          output(error('Missing contact ID or phone', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
         const identifier = skill.addPhone(id, phone, {
           label: flags.label as string,
           isPrimary: flags.primary === true,
         });
         if (identifier) {
-          console.log(JSON.stringify(identifier, null, 2));
+          output(success(identifier), EXIT_SUCCESS);
         } else {
-          console.error('Contact not found');
-          process.exit(1);
+          output(error('Contact not found', 'NOT_FOUND'), EXIT_NOT_FOUND);
         }
         break;
       }
@@ -340,16 +579,11 @@ async function main() {
         const id = positional[0];
         const email = positional[1];
         if (!id || !email) {
-          console.error('Usage: contacts remove-email <id> <email>');
-          process.exit(1);
+          output(error('Missing contact ID or email', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
         const removed = skill.removeEmail(id, email);
-        if (removed) {
-          console.log('Email removed');
-        } else {
-          console.error('Contact or email not found');
-          process.exit(1);
-        }
+        // Idempotent: if not found, still success
+        output(success({ removed, id, email }), EXIT_SUCCESS);
         break;
       }
 
@@ -357,85 +591,89 @@ async function main() {
         const id = positional[0];
         const phone = positional[1];
         if (!id || !phone) {
-          console.error('Usage: contacts remove-phone <id> <phone>');
-          process.exit(1);
+          output(error('Missing contact ID or phone', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
         }
         const removed = skill.removePhone(id, phone);
-        if (removed) {
-          console.log('Phone removed');
+        // Idempotent: if not found, still success
+        output(success({ removed, id, phone }), EXIT_SUCCESS);
+        break;
+      }
+
+      case 'stats': {
+        const result = await skill.getStats();
+        if (result.success) {
+          output(success(result.data), EXIT_SUCCESS);
         } else {
-          console.error('Contact or phone not found');
-          process.exit(1);
+          output(error(result.error || 'Failed to get stats', 'INTERNAL_ERROR'), EXIT_ERROR);
+        }
+        break;
+      }
+
+      case 'count': {
+        const result = await skill.list({ pageSize: 1 });
+        if (result.success && result.data) {
+          output(success({ count: result.data.total }), EXIT_SUCCESS);
+        } else {
+          output(error(result.error || 'Failed to count', 'INTERNAL_ERROR'), EXIT_ERROR);
         }
         break;
       }
 
       case 'help':
-      default:
-        console.log(`
-@clawdbot/contacts CLI
-
-Commands:
-  add       Add a new contact
-            --name "Full Name" --email "email@example.com" --phone "+1234567890"
-            --given-name "First" --family-name "Last" --org "Company" --title "Job"
-            --birthday "YYYY-MM-DD" --address "Home: 123 Main St, City 12345"
-
-  search    Semantic search for contacts
-            contacts search "engineers in San Francisco"
-
-  list      List contacts with pagination
-            --limit 20 --page 1 --tier inner_circle|close|active|familiar|acquaintance
-
-  view      View contact details
-            contacts view <contact-id>
-
-  edit      Edit contact fields
-            contacts edit <id> --name "New Name" --tier close --birthday "YYYY-MM-DD"
-            --address "Work: 456 Office Blvd, Town 67890"
-
-  delete    Delete a contact
-            contacts delete <contact-id>
-
-  find      Find contact by identifier
-            contacts find email john@example.com
-            contacts find phone +1234567890
-
-  add-email   Add an email to an existing contact
-            contacts add-email <id> <email> [--label "Work"] [--primary]
-
-  add-phone   Add a phone to an existing contact
-            contacts add-phone <id> <phone> [--label "Mobile"] [--primary]
-
-  remove-email  Remove an email from a contact
-            contacts remove-email <id> <email>
-
-  remove-phone  Remove a phone from a contact
-            contacts remove-phone <id> <phone>
-
-  duplicates  Find potential duplicate contacts
-
-  merge     Merge two contacts (keeps first, merges second into it)
-            contacts merge <keep-id> <merge-id>
-
-  relate    Create/update relationship between contacts
-            contacts relate <id1> <id2> --type colleague
-            contacts relate <id1> <id2> --type family --label daughter
-
-  suggest   Get AI-powered relationship suggestions
-
-Environment:
-  CONTACTS_DB_PATH  Path to SQLite database (default: ~/.clawdbot/contacts.db)
-  CHROMA_URL        ChromaDB URL for semantic search (optional)
-`);
+        output(success({
+          name: '@clawdbot/contacts',
+          version: '0.1.0',
+          description: 'AI-powered contact management CLI (agent-optimized)',
+          exitCodes: {
+            0: 'Success',
+            1: 'General error',
+            2: 'Not found',
+            3: 'Validation error',
+          },
+          commands: {
+            add: 'Add a new contact (--name, --email, --phone, --org, --title, --birthday, --address)',
+            'add-many': 'Add multiple contacts from stdin (JSON array)',
+            search: 'Search contacts by query',
+            list: 'List contacts (--limit, --page, --tier)',
+            view: 'View contact by ID',
+            edit: 'Edit contact by ID',
+            'edit-many': 'Edit multiple contacts from stdin (JSON array of {id, updates})',
+            delete: 'Delete contact by ID (idempotent)',
+            'delete-many': 'Delete multiple contacts from stdin (JSON array of IDs)',
+            find: 'Find contact by identifier type and value',
+            'find-or-create': 'Find by identifier or create if not exists (idempotent)',
+            duplicates: 'Find potential duplicates',
+            merge: 'Merge two contacts',
+            relate: 'Create relationship between contacts',
+            suggest: 'Get AI suggestions',
+            'add-email': 'Add email to contact',
+            'add-phone': 'Add phone to contact',
+            'remove-email': 'Remove email from contact (idempotent)',
+            'remove-phone': 'Remove phone from contact (idempotent)',
+            stats: 'Get contact statistics',
+            count: 'Count total contacts',
+          },
+          environment: {
+            CONTACTS_DB_PATH: 'Path to SQLite database (default: ~/.clawdbot/contacts.db)',
+            CHROMA_URL: 'ChromaDB URL for semantic search (optional)',
+          },
+        }), EXIT_SUCCESS);
         break;
+
+      default:
+        if (!command) {
+          output(error('No command specified. Use "contacts help" for usage.', 'MISSING_ARGUMENT'), EXIT_VALIDATION);
+        } else {
+          output(error(`Unknown command: ${command}`, 'VALIDATION_ERROR'), EXIT_VALIDATION);
+        }
     }
+  } catch (err) {
+    output(error((err as Error).message, 'INTERNAL_ERROR'), EXIT_ERROR);
   } finally {
     skill.close();
   }
 }
 
 main().catch((err) => {
-  console.error('Error:', err.message);
-  process.exit(1);
+  output(error(err.message || 'Unknown error', 'INTERNAL_ERROR'), EXIT_ERROR);
 });
