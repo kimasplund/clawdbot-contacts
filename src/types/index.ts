@@ -149,6 +149,7 @@ export const RelationshipSchema = z.object({
   sourceId: z.string().uuid(),          // Contact A
   targetId: z.string().uuid(),          // Contact B
   type: RelationshipTypeSchema,
+  label: z.string().optional(),         // "daughter", "wife", "mother", etc.
   strength: StrengthDimensionsSchema,
   context: z.array(z.string()).default([]), // "met at conference", "through work"
   since: z.date().optional(),           // When relationship started

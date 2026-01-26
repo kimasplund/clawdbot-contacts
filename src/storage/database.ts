@@ -144,6 +144,7 @@ export class ContactDatabase {
           source_id TEXT NOT NULL,
           target_id TEXT NOT NULL,
           type TEXT NOT NULL,
+          label TEXT,
           strength_overall REAL,
           strength_recency REAL,
           strength_frequency REAL,
@@ -164,6 +165,13 @@ export class ContactDatabase {
           UNIQUE(source_id, target_id, type)
         )
       `);
+
+      // Add label column if it doesn't exist (migration for existing databases)
+      try {
+        this.db.exec(`ALTER TABLE relationships ADD COLUMN label TEXT`);
+      } catch {
+        // Column already exists, ignore
+      }
 
       // ========================================================================
       // Interactions Table

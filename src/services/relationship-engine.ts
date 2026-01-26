@@ -84,6 +84,7 @@ interface RelationshipRow {
   source_id: string;
   target_id: string;
   type: string;
+  label: string | null;
   strength_overall: number | null;
   strength_recency: number | null;
   strength_frequency: number | null;
@@ -156,13 +157,13 @@ export class RelationshipEngine {
     this.stmts = {
       insertRelationship: this.db.prepare(`
         INSERT INTO relationships (
-          id, source_id, target_id, type,
+          id, source_id, target_id, type, label,
           strength_overall, strength_recency, strength_frequency,
           strength_intimacy, strength_reciprocity,
           context, since, notes, valid_from, valid_to,
           source, confidence, metadata, created_at, updated_at
         ) VALUES (
-          @id, @source_id, @target_id, @type,
+          @id, @source_id, @target_id, @type, @label,
           @strength_overall, @strength_recency, @strength_frequency,
           @strength_intimacy, @strength_reciprocity,
           @context, @since, @notes, @valid_from, @valid_to,
@@ -173,6 +174,7 @@ export class RelationshipEngine {
       updateRelationship: this.db.prepare(`
         UPDATE relationships SET
           type = @type,
+          label = @label,
           strength_overall = @strength_overall,
           strength_recency = @strength_recency,
           strength_frequency = @strength_frequency,
@@ -247,6 +249,7 @@ export class RelationshipEngine {
     sourceId: string;
     targetId: string;
     type: RelationshipType;
+    label?: string;
     context?: string[];
     since?: Date;
     notes?: string;
@@ -270,6 +273,7 @@ export class RelationshipEngine {
       sourceId: options.sourceId,
       targetId: options.targetId,
       type: options.type,
+      label: options.label,
       strength,
       context: options.context || [],
       since: options.since,
@@ -315,6 +319,7 @@ export class RelationshipEngine {
     id: string,
     updates: Partial<{
       type: RelationshipType;
+      label: string;
       context: string[];
       notes: string;
       validTo: Date;
@@ -327,6 +332,7 @@ export class RelationshipEngine {
     const updated: Relationship = {
       ...existing,
       type: updates.type ?? existing.type,
+      label: updates.label ?? existing.label,
       context: updates.context ?? existing.context,
       notes: updates.notes ?? existing.notes,
       validTo: updates.validTo ?? existing.validTo,
@@ -714,6 +720,7 @@ export class RelationshipEngine {
       source_id: rel.sourceId,
       target_id: rel.targetId,
       type: rel.type,
+      label: rel.label ?? null,
       strength_overall: rel.strength.overall,
       strength_recency: rel.strength.recency,
       strength_frequency: rel.strength.frequency,
@@ -738,6 +745,7 @@ export class RelationshipEngine {
       sourceId: row.source_id,
       targetId: row.target_id,
       type: row.type as RelationshipType,
+      label: row.label ?? undefined,
       strength: {
         overall: row.strength_overall ?? 0,
         recency: row.strength_recency ?? 0,

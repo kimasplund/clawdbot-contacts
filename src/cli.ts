@@ -10,6 +10,10 @@
  *   contacts edit <id> --field value
  *   contacts delete <id>
  *   contacts find email john@example.com
+ *   contacts add-email <id> <email>
+ *   contacts add-phone <id> <phone>
+ *   contacts remove-email <id> <email>
+ *   contacts remove-phone <id> <phone>
  *   contacts duplicates
  *   contacts merge <id1> <id2>
  *   contacts relate <id1> <id2> --type colleague
@@ -20,6 +24,7 @@
 
 import { ContactSkill } from './index.js';
 import type {
+  Address,
   Contact,
   ContactInput,
   RelationshipType,
@@ -27,6 +32,35 @@ import type {
 
 const args = process.argv.slice(2);
 const command = args[0];
+
+// Parse address string into address object
+// Supports: "Home: Street, City ZIP" or just "Street, City ZIP"
+function parseAddress(input: string): {
+  type: 'home' | 'work' | 'other';
+  label?: string;
+  streetAddress: string;
+} {
+  const typeMatch = input.match(/^(home|work|other):\s*/i);
+  const labelMatch = !typeMatch ? input.match(/^([^:]+):\s*/) : null;
+
+  let type: 'home' | 'work' | 'other' = 'other';
+  let label: string | undefined;
+  let address = input;
+
+  if (typeMatch) {
+    type = typeMatch[1]!.toLowerCase() as 'home' | 'work' | 'other';
+    address = input.slice(typeMatch[0]!.length);
+  } else if (labelMatch) {
+    label = labelMatch[1]!.trim();
+    address = input.slice(labelMatch[0]!.length);
+  }
+
+  return {
+    type,
+    label,
+    streetAddress: address.trim(),
+  };
+}
 
 // Parse flags from args
 function parseFlags(args: string[]): Record<string, string | boolean> {
@@ -86,6 +120,7 @@ async function main() {
           jobTitle: flags.title as string,
           source: 'cli',
           identifiers: [],
+          addresses: [],
         };
 
         if (flags.email) {
@@ -103,6 +138,13 @@ async function main() {
             source: 'cli',
             confidence: 1.0,
           });
+        }
+        if (flags.address) {
+          const parsed = parseAddress(flags.address as string);
+          input.addresses!.push(parsed);
+        }
+        if (flags.birthday) {
+          input.birthday = new Date(flags.birthday as string);
         }
 
         const contact = await skill.add(input);
@@ -164,6 +206,11 @@ async function main() {
         if (flags.title) updates.jobTitle = flags.title as string;
         if (flags.tier) updates.tier = flags.tier as Contact['tier'];
         if (flags.notes) updates.notes = flags.notes as string;
+        if (flags.birthday) updates.birthday = new Date(flags.birthday as string);
+        if (flags.address) {
+          const parsed = parseAddress(flags.address as string);
+          updates.addresses = [parsed as Address];
+        }
 
         const contact = await skill.edit(id, updates);
         if (contact) {
@@ -223,12 +270,14 @@ async function main() {
       case 'relate': {
         const [id1, id2] = positional;
         const type = flags.type as RelationshipType || 'contact';
+        const label = flags.label as string | undefined;
         if (!id1 || !id2) {
-          console.error('Usage: contacts relate <id1> <id2> --type <type>');
+          console.error('Usage: contacts relate <id1> <id2> --type <type> [--label <label>]');
           console.error('Types: family, friend, colleague, acquaintance, contact');
+          console.error('Labels: daughter, wife, mother, son, husband, father, etc.');
           process.exit(1);
         }
-        const rel = await skill.relate(id1, id2, type);
+        const rel = await skill.relate(id1, id2, type, { label });
         console.log(JSON.stringify(rel, null, 2));
         break;
       }
@@ -236,6 +285,80 @@ async function main() {
       case 'suggest': {
         const suggestions = await skill.suggest();
         console.log(JSON.stringify(suggestions, null, 2));
+        break;
+      }
+
+      case 'add-email': {
+        const id = positional[0];
+        const email = positional[1];
+        if (!id || !email) {
+          console.error('Usage: contacts add-email <id> <email>');
+          process.exit(1);
+        }
+        const identifier = skill.addEmail(id, email, {
+          label: flags.label as string,
+          isPrimary: flags.primary === true,
+        });
+        if (identifier) {
+          console.log(JSON.stringify(identifier, null, 2));
+        } else {
+          console.error('Contact not found');
+          process.exit(1);
+        }
+        break;
+      }
+
+      case 'add-phone': {
+        const id = positional[0];
+        const phone = positional[1];
+        if (!id || !phone) {
+          console.error('Usage: contacts add-phone <id> <phone>');
+          process.exit(1);
+        }
+        const identifier = skill.addPhone(id, phone, {
+          label: flags.label as string,
+          isPrimary: flags.primary === true,
+        });
+        if (identifier) {
+          console.log(JSON.stringify(identifier, null, 2));
+        } else {
+          console.error('Contact not found');
+          process.exit(1);
+        }
+        break;
+      }
+
+      case 'remove-email': {
+        const id = positional[0];
+        const email = positional[1];
+        if (!id || !email) {
+          console.error('Usage: contacts remove-email <id> <email>');
+          process.exit(1);
+        }
+        const removed = skill.removeEmail(id, email);
+        if (removed) {
+          console.log('Email removed');
+        } else {
+          console.error('Contact or email not found');
+          process.exit(1);
+        }
+        break;
+      }
+
+      case 'remove-phone': {
+        const id = positional[0];
+        const phone = positional[1];
+        if (!id || !phone) {
+          console.error('Usage: contacts remove-phone <id> <phone>');
+          process.exit(1);
+        }
+        const removed = skill.removePhone(id, phone);
+        if (removed) {
+          console.log('Phone removed');
+        } else {
+          console.error('Contact or phone not found');
+          process.exit(1);
+        }
         break;
       }
 
@@ -248,6 +371,7 @@ Commands:
   add       Add a new contact
             --name "Full Name" --email "email@example.com" --phone "+1234567890"
             --given-name "First" --family-name "Last" --org "Company" --title "Job"
+            --birthday "YYYY-MM-DD" --address "Home: 123 Main St, City 12345"
 
   search    Semantic search for contacts
             contacts search "engineers in San Francisco"
@@ -259,7 +383,8 @@ Commands:
             contacts view <contact-id>
 
   edit      Edit contact fields
-            contacts edit <id> --name "New Name" --tier close
+            contacts edit <id> --name "New Name" --tier close --birthday "YYYY-MM-DD"
+            --address "Work: 456 Office Blvd, Town 67890"
 
   delete    Delete a contact
             contacts delete <contact-id>
@@ -268,6 +393,18 @@ Commands:
             contacts find email john@example.com
             contacts find phone +1234567890
 
+  add-email   Add an email to an existing contact
+            contacts add-email <id> <email> [--label "Work"] [--primary]
+
+  add-phone   Add a phone to an existing contact
+            contacts add-phone <id> <phone> [--label "Mobile"] [--primary]
+
+  remove-email  Remove an email from a contact
+            contacts remove-email <id> <email>
+
+  remove-phone  Remove a phone from a contact
+            contacts remove-phone <id> <phone>
+
   duplicates  Find potential duplicate contacts
 
   merge     Merge two contacts (keeps first, merges second into it)
@@ -275,6 +412,7 @@ Commands:
 
   relate    Create/update relationship between contacts
             contacts relate <id1> <id2> --type colleague
+            contacts relate <id1> <id2> --type family --label daughter
 
   suggest   Get AI-powered relationship suggestions
 

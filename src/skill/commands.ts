@@ -439,6 +439,7 @@ export class ContactCommandHandler {
     targetId: string,
     type: RelationshipType,
     options: {
+      label?: string;
       context?: string[];
       since?: Date;
       notes?: string;
@@ -458,16 +459,18 @@ export class ContactCommandHandler {
       sourceId,
       targetId,
       type,
+      label: options.label,
       context: options.context,
       since: options.since,
       notes: options.notes,
       source: 'user',
     });
 
+    const labelSuffix = options.label ? ` [${options.label}]` : '';
     return {
       success: true,
       data: relationship,
-      message: `Relationship created: ${source.displayName} → ${target.displayName} (${type})`,
+      message: `Relationship created: ${source.displayName} → ${target.displayName} (${type}${labelSuffix})`,
     };
   }
 

@@ -231,6 +231,64 @@ export class ContactSkill {
   }
 
   /**
+   * Add an email to a contact
+   */
+  addEmail(contactId: string, email: string, options?: { label?: string; isPrimary?: boolean }) {
+    const contact = this.storage.get(contactId);
+    if (!contact) return null;
+
+    return this.storage.addIdentifier(contactId, {
+      type: 'email',
+      value: email,
+      normalized: email.toLowerCase().trim(),
+      source: 'cli',
+      confidence: 1.0,
+      isPrimary: options?.isPrimary ?? false,
+      verified: false,
+      label: options?.label,
+    });
+  }
+
+  /**
+   * Add a phone to a contact
+   */
+  addPhone(contactId: string, phone: string, options?: { label?: string; isPrimary?: boolean }) {
+    const contact = this.storage.get(contactId);
+    if (!contact) return null;
+
+    return this.storage.addIdentifier(contactId, {
+      type: 'phone',
+      value: phone,
+      normalized: phone.replace(/[^+\d]/g, ''),
+      source: 'cli',
+      confidence: 1.0,
+      isPrimary: options?.isPrimary ?? false,
+      verified: false,
+      label: options?.label,
+    });
+  }
+
+  /**
+   * Remove an email from a contact
+   */
+  removeEmail(contactId: string, email: string): boolean {
+    const contact = this.storage.get(contactId);
+    if (!contact) return false;
+
+    return this.storage.removeIdentifier(contactId, 'email', email);
+  }
+
+  /**
+   * Remove a phone from a contact
+   */
+  removePhone(contactId: string, phone: string): boolean {
+    const contact = this.storage.get(contactId);
+    if (!contact) return false;
+
+    return this.storage.removeIdentifier(contactId, 'phone', phone);
+  }
+
+  /**
    * Create relationship
    */
   async relate(

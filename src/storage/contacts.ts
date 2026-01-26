@@ -626,7 +626,7 @@ export class ContactStorage {
   /**
    * Add identifier to existing contact
    */
-  addIdentifier(contactId: string, identifier: Omit<Identifier, 'id' | 'createdAt' | 'updatedAt'>): Identifier {
+  addIdentifier(contactId: string, identifier: Omit<Identifier, 'id' | 'createdAt' | 'updatedAt' | 'normalized'> & { normalized?: string }): Identifier {
     const now = new Date();
     const id = uuidv4();
 
@@ -645,6 +645,27 @@ export class ContactStorage {
     stmt.run(now.toISOString(), contactId);
 
     return fullIdentifier;
+  }
+
+  /**
+   * Remove identifier from existing contact
+   */
+  removeIdentifier(contactId: string, type: string, value: string): boolean {
+    const normalized = this.normalizeIdentifier(type, value);
+
+    const stmt = this.db.prepare(
+      'DELETE FROM identifiers WHERE contact_id = ? AND type = ? AND normalized = ?'
+    );
+    const result = stmt.run(contactId, type, normalized);
+
+    if (result.changes > 0) {
+      // Update contact's updated_at
+      const updateStmt = this.db.prepare('UPDATE contacts SET updated_at = ? WHERE id = ?');
+      updateStmt.run(new Date().toISOString(), contactId);
+      return true;
+    }
+
+    return false;
   }
 
   // ============================================================================
