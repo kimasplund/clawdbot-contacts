@@ -619,6 +619,13 @@ async function main() {
         break;
       }
 
+      case 'reindex': {
+        // Reindex all contacts into ChromaDB
+        const count = await skill.reindex();
+        output(success({ indexed: count, message: `Reindexed ${count} contacts into ChromaDB` }), EXIT_SUCCESS);
+        break;
+      }
+
       case 'help':
         output(success({
           name: '@clawdbot/contacts',
@@ -652,6 +659,7 @@ async function main() {
             'remove-phone': 'Remove phone from contact (idempotent)',
             stats: 'Get contact statistics',
             count: 'Count total contacts',
+            reindex: 'Reindex all contacts into ChromaDB for semantic search',
           },
           environment: {
             CONTACTS_DB_PATH: 'Path to SQLite database (default: ~/.clawdbot/contacts.db)',

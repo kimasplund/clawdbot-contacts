@@ -226,8 +226,8 @@ export class ContactCommandHandler {
     tier?: Tier;
     tag?: string;
     organization?: string;
-    starred?: boolean;
-    archived?: boolean;
+    isStarred?: boolean;
+    isArchived?: boolean;
   } = {}): Promise<CommandResult<ListResult>> {
     const page = options.page ?? 1;
     const pageSize = options.pageSize ?? 20;
@@ -243,7 +243,7 @@ export class ContactCommandHandler {
       contacts = this.storage.list({
         limit: pageSize,
         offset,
-        includeArchived: options.archived,
+        includeArchived: options.isArchived === true,
       });
     }
 
@@ -253,11 +253,15 @@ export class ContactCommandHandler {
         c.organization?.toLowerCase().includes(options.organization!.toLowerCase())
       );
     }
-    if (options.starred !== undefined) {
-      contacts = contacts.filter(c => c.isStarred === options.starred);
+    // Apply starred/archived filters
+    if (options.isStarred !== undefined) {
+      contacts = contacts.filter(c => c.isStarred === options.isStarred);
+    }
+    if (options.isArchived !== undefined) {
+      contacts = contacts.filter(c => c.isArchived === options.isArchived);
     }
 
-    const total = this.storage.count(options.archived);
+    const total = this.storage.count(options.isArchived === true);
 
     return {
       success: true,
