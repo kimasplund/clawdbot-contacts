@@ -33,8 +33,16 @@ import type {
 const args = process.argv.slice(2);
 const command = args[0];
 
-// Parse address string into address object
-// Supports: "Home: Street, City ZIP" or just "Street, City ZIP"
+/**
+ * Parse address string into address object.
+ *
+ * Supported formats:
+ * - "Home: 123 Main St, City 12345" → type: 'home', streetAddress: '123 Main St, City 12345'
+ * - "Work: Office Blvd" → type: 'work', streetAddress: 'Office Blvd'
+ * - "Other: Address" → type: 'other', streetAddress: 'Address'
+ * - "Custom Label: Address" → type: 'other', label: 'Custom Label', streetAddress: 'Address'
+ * - "Plain address" → type: 'other', streetAddress: 'Plain address'
+ */
 function parseAddress(input: string): {
   type: 'home' | 'work' | 'other';
   label?: string;
