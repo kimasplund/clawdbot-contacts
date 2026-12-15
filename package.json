@@ -43,8 +43,8 @@
     "chromadb-default-embed": "^2.14.0",
     "neo4j-driver": "^6.0.1",
     "pg": "^8.17.2",
-    "uuid": "^11.0.5",
-    "zod": "^3.24.1"
+    "uuid": "^14.0.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",
@@ -54,7 +54,7 @@
     "eslint": "^9.18.0",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.20.0",
-    "vitest": "^3.0.4"
+    "vitest": "^4.1.11"
   },
   "peerDependencies": {
     "@clawdbot/email": "^0.1.0"
